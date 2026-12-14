@@ -184,6 +184,57 @@ describe("Domain Expiry", () => {
         });
     });
 
+    test("checkExpiry() skips failed lookups and limits retries", async (t) => {
+        const lookup = t.mock.method(DomainExpiry.prototype, "getExpiryDate", async () => null);
+        assert.strictEqual(await DomainExpiry.checkExpiry("failed.example"), undefined);
+        assert.strictEqual(await DomainExpiry.checkExpiry("failed.example"), undefined);
+        assert.strictEqual(lookup.mock.callCount(), 1);
+        assert.ok(!(await DomainExpiry.findByName("failed.example")));
+    });
+
+    test("checkExpiry() keeps the last good date and notification state on malformed RDAP data", async (t) => {
+        const domain = DomainExpiry.createByName("stale.example");
+        domain.expiry = "2030-01-01 00:00:00.000";
+        domain.lastCheck = R.isoDateTimeMillis(dayjs.utc().subtract(2, "day"));
+        domain.lastExpiryNotificationSent = 7;
+        await R.store(domain);
+        t.mock.method(DomainExpiry.prototype, "getExpiryDate", async () => new Date("invalid"));
+
+        assert.strictEqual(await DomainExpiry.checkExpiry(domain.domain), domain.expiry);
+        const cached = await DomainExpiry.findByName(domain.domain);
+        assert.strictEqual(cached.expiry, domain.expiry);
+        assert.strictEqual(cached.lastCheck, domain.lastCheck);
+        assert.strictEqual(cached.lastExpiryNotificationSent, 7);
+    });
+
+    test("checkExpiry() replaces an invalid cache entry even when recent", async (t) => {
+        const domain = DomainExpiry.createByName("invalid.example");
+        domain.expiry = "Invalid Date";
+        domain.lastCheck = R.isoDateTimeMillis(dayjs.utc());
+        await R.store(domain);
+        const expiry = new Date("2030-01-01T00:00:00Z");
+        t.mock.method(DomainExpiry.prototype, "getExpiryDate", async () => expiry);
+        assert.deepStrictEqual(await DomainExpiry.checkExpiry(domain.domain), expiry);
+    });
+
+    test("checkExpiry() stores and reuses UTC expiry in a non-UTC timezone", async (t) => {
+        const originalTZ = process.env.TZ;
+        t.after(() => {
+            if (originalTZ === undefined) {
+                delete process.env.TZ;
+            } else {
+                process.env.TZ = originalTZ;
+            }
+        });
+        process.env.TZ = "Europe/Helsinki";
+        const expiry = new Date("2030-03-15T21:52:33+02:00");
+        const lookup = t.mock.method(DomainExpiry.prototype, "getExpiryDate", async () => expiry);
+
+        assert.deepStrictEqual(await DomainExpiry.checkExpiry("utc.example"), expiry);
+        assert.strictEqual(await DomainExpiry.checkExpiry("utc.example"), "2030-03-15 19:52:33.000");
+        assert.strictEqual(lookup.mock.callCount(), 1);
+    });
+
     test("checkExpiry() caches expiration date in database", async () => {
         await retryExternalService(async () => {
             await DomainExpiry.checkExpiry("google.com"); // RDAP -> Cache

@@ -11,6 +11,7 @@ const { Settings } = require("../settings");
 let cacheRdapDnsData = null;
 let nextChecking = 0;
 let running = false;
+const failedLookups = new Set();
 
 /**
  * Find the RDAP server for a given TLD
@@ -132,7 +133,7 @@ async function getRdapDomainExpiryDate(domain) {
         return null;
     }
     for (const event of rdapInfos["events"]) {
-        if (event["eventAction"] === "expiration") {
+        if (event["eventAction"] === "expiration" && event["eventDate"]) {
             return new Date(event["eventDate"]);
         }
     }
@@ -273,29 +274,34 @@ class DomainExpiry extends BeanModel {
     /**
      * @param {string} domainName Monitor object
      * @throws {TranslatableError} If the domain is not supported
-     * @returns {Promise<Date | undefined>} the expiry date
+     * @returns {Promise<Date | string | undefined>} the fetched or cached expiry date
      */
     static async checkExpiry(domainName) {
         let bean = await DomainExpiry.findByDomainNameOrCreate(domainName);
         let expiryDate;
 
-        if (bean?.lastCheck && dayjs.utc().diff(dayjs.utc(bean.lastCheck), "day") < 1) {
+        const cachedExpiry = bean?.expiry && dayjs.utc(bean.expiry).isValid() ? bean.expiry : undefined;
+        const fresh = cachedExpiry && bean.lastCheck && dayjs.utc().diff(dayjs.utc(bean.lastCheck), "day") < 1;
+        if (fresh || failedLookups.has(domainName)) {
             log.debug("domain_expiry", `Domain expiry already checked recently for ${bean.domain}, won't re-check.`);
-            return bean.expiry;
+            return cachedExpiry;
         } else if (bean) {
             expiryDate = await bean.getExpiryDate();
+            const expiryUTC = dayjs.utc(expiryDate);
+            if (!expiryDate || !expiryUTC.isValid()) {
+                // Keep the last good date and avoid retrying RDAP on every heartbeat.
+                failedLookups.add(domainName);
+                setTimeout(() => failedLookups.delete(domainName), 60 * 60 * 1000).unref();
+                return cachedExpiry;
+            }
 
-            if (dayjs.utc(expiryDate).isAfter(dayjs.utc(bean.expiry))) {
+            if (expiryUTC.isAfter(dayjs.utc(bean.expiry))) {
                 bean.lastExpiryNotificationSent = null;
             }
 
-            bean.expiry = R.isoDateTimeMillis(expiryDate);
+            bean.expiry = R.isoDateTimeMillis(expiryUTC);
             bean.lastCheck = R.isoDateTimeMillis(dayjs.utc());
             await R.store(bean);
-        }
-
-        if (expiryDate === null) {
-            return;
         }
 
         return expiryDate;
